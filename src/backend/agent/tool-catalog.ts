@@ -124,10 +124,11 @@ function catalogNames(catalog: typeof BUILTIN_TOOL_CATALOG): string {
 
 const qualifiedName = z.string().trim().min(1).max(160);
 const searchQuery = z.string().trim().min(1).max(200);
+const SEARCH_RESULT_LIMIT = 10;
 const searchShape = {
   queries: z.array(searchQuery).min(1).max(10).optional(),
   query: searchQuery.optional(),
-  limit: z.number().int().min(1).max(10).optional(),
+  limit: z.number().int().min(1).max(SEARCH_RESULT_LIMIT).optional(),
 };
 const describeShape = { names: z.array(qualifiedName).min(1).max(10).optional(), name: qualifiedName.optional() };
 const callArgumentsObject = z.object({}).catchall(z.unknown());
@@ -382,8 +383,14 @@ const SYNONYMS: ReadonlyMap<string, readonly string[]> = new Map(
 );
 
 type SearchText = { words: ReadonlySet<string>; stems: ReadonlySet<string> };
-type SearchFields = { name: SearchText; description: SearchText };
-type SearchIndex = { fields: readonly SearchFields[]; documents: ReadonlyMap<string, number> };
+type SearchFields = { name: SearchText; description: SearchText; toolWords: readonly string[] };
+type SearchIndex = {
+  fields: readonly SearchFields[];
+  documents: ReadonlyMap<string, number>;
+  namedMatches: Map<string, readonly ToolMatch[]>;
+};
+type ToolMatch = { entry: (typeof BUILTIN_TOOL_CATALOG)[number]; exact: boolean; strong: boolean };
+type QueryTerm = { term: string; termStem: string; synonyms: readonly string[]; weight: number };
 
 const searchIndexes = new Map<typeof BUILTIN_TOOL_CATALOG, SearchIndex>();
 
@@ -395,14 +402,25 @@ function searchText(text: string): SearchText {
 function searchIndex(catalog: typeof BUILTIN_TOOL_CATALOG): SearchIndex {
   const cached = searchIndexes.get(catalog);
   if (cached) return cached;
-  const fields = catalog.map((entry) => ({ name: searchText(entry.name), description: searchText(entry.description) }));
+  const fields = catalog.map((entry) => ({
+    name: searchText(entry.name),
+    description: searchText(entry.description),
+    toolWords: words(entry.tool),
+  }));
   const documents = new Map<string, number>();
   for (const { name, description } of fields)
     for (const term of new Set([...name.stems, ...description.stems]))
       documents.set(term, (documents.get(term) ?? 0) + 1);
-  const index = { fields, documents };
+  const index: SearchIndex = { fields, documents, namedMatches: new Map() };
   searchIndexes.set(catalog, index);
   return index;
+}
+
+function queryTerms(index: SearchIndex, terms: ReadonlySet<string>): QueryTerm[] {
+  return [...terms].map((term) => {
+    const termStem = stem(term);
+    return { term, termStem, synonyms: SYNONYMS.get(termStem) ?? [], weight: termWeight(index, termStem) };
+  });
 }
 
 function termWeight(index: SearchIndex, term: string): number {
@@ -419,15 +437,11 @@ function fieldScore(fields: SearchFields, word: string, wordStem: string): numbe
   return Math.max(3 * textScore(fields.name, word, wordStem), textScore(fields.description, word, wordStem));
 }
 
-function searchScore(index: SearchIndex, fields: SearchFields, terms: ReadonlySet<string>): number {
+function searchScore(fields: SearchFields, terms: readonly QueryTerm[]): number {
   let score = 0;
-  for (const term of terms) {
-    const termStem = stem(term);
-    const synonymScore = Math.max(
-      0,
-      ...(SYNONYMS.get(termStem) ?? []).map((synonym) => fieldScore(fields, synonym, synonym)),
-    );
-    score += termWeight(index, termStem) * Math.max(fieldScore(fields, term, termStem), SYNONYM_WEIGHT * synonymScore);
+  for (const { term, termStem, synonyms, weight } of terms) {
+    const synonymScore = Math.max(0, ...synonyms.map((synonym) => fieldScore(fields, synonym, synonym)));
+    score += weight * Math.max(fieldScore(fields, term, termStem), SYNONYM_WEIGHT * synonymScore);
   }
   return score;
 }
@@ -667,23 +681,33 @@ function toolGuidanceFor(entries: readonly (typeof BUILTIN_TOOL_CATALOG)[number]
   return [...new Set(entries.flatMap((entry) => toolGuidance(entry.namespace, entry.tool)))];
 }
 
+function rankedTools(catalog: typeof BUILTIN_TOOL_CATALOG, queries: readonly string[], terms: ReadonlySet<string>) {
+  const index = searchIndex(catalog);
+  const single = queries.length === 1 ? queries[0] : undefined;
+  const cached = single && index.namedMatches.get(single);
+  if (cached) return cached;
+  const weighted = queryTerms(index, terms);
+  const matches = catalog
+    .map((entry, position) => {
+      const exact = queries.some((query) => query === entry.name || query === entry.tool);
+      const fields = index.fields[position];
+      const strong = exact || Boolean(fields?.toolWords.every((word) => terms.has(word)));
+      const score = fields ? searchScore(fields, weighted) : 0;
+      return { entry, index: position, exact, strong, score };
+    })
+    .filter((result) => result.exact || result.score > 0)
+    .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || a.index - b.index);
+  if (single && matches[0]?.exact) index.namedMatches.set(single, matches.slice(0, SEARCH_RESULT_LIMIT));
+  return matches;
+}
+
 export function discoverTools(params: DynamicToolCallParams, provider: AgentProviderId) {
   const catalog = catalogFor(provider);
   if (params.tool === "tool_search") {
     const search = searchTerms(params);
     if (!search) throw new Error(sourceText("error.agent.toolRequestInvalid"));
     const { queries, terms } = search;
-    const index = searchIndex(catalog);
-    const matches = catalog
-      .map((entry, position) => {
-        const exact = queries.some((query) => query === entry.name || query === entry.tool);
-        const strong = exact || words(entry.tool).every((word) => terms.has(word));
-        const fields = index.fields[position];
-        const score = fields ? searchScore(index, fields, terms) : 0;
-        return { entry, index: position, exact, strong, score };
-      })
-      .filter((result) => result.exact || result.score > 0)
-      .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || a.index - b.index);
+    const matches = rankedTools(catalog, queries, terms);
     const found = matches.slice(0, search.limit ?? 5).map(({ entry, strong }) => ({ entry, strong }));
     const ready = new Set(
       found
