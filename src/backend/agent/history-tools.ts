@@ -89,6 +89,7 @@ const id = z.string().min(1).max(512);
 const cursorText = z.string().min(1).max(4096);
 const SEARCH_ALL_THREADS = 8;
 const SEARCH_ALL_CHARACTERS = 8_000;
+const SEARCH_FIRST_ROWS = 8;
 const SEARCH_SCAN_ROWS = 200;
 const SEARCH_SCAN_BUDGET = 2_000;
 const SEARCH_TERMS = /"([^"]+)"|(\S+)/gu;
@@ -820,7 +821,7 @@ export class HistoryTools {
         nextCursor: null,
         order: "newest-first",
       };
-    const scanLimit = search ? SEARCH_SCAN_ROWS : limit;
+    const scanLimit = search ? SEARCH_FIRST_ROWS : limit;
     const progressNotes = Boolean(search || read?.messageId);
     const selection = {
       progressNotes,
@@ -902,10 +903,14 @@ export class HistoryTools {
     let before = first.before;
     let more = before !== null;
     let unreadBudget = search ? scanBudget - scanLimit : 0;
+    let scanned = scanLimit;
     let searched = 0;
     for (let index = 0; ; index += 1) {
       while (index === rows.length && before !== null && unreadBudget > 0 && result.messages.length < limit) {
-        const count = Math.min(SEARCH_SCAN_ROWS, unreadBudget);
+        const batchSize =
+          scanned < SEARCH_SCAN_ROWS ? Math.min(scanned * 4, SEARCH_SCAN_ROWS - scanned) : SEARCH_SCAN_ROWS;
+        const count = Math.min(batchSize, unreadBudget);
+        scanned += count;
         unreadBudget -= count;
         yield* Effect.yieldNow;
         const anchor: string = before;
